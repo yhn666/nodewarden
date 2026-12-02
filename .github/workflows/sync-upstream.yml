@@ -1,0 +1,185 @@
+name: Sync upstream
+
+# 说明（改动要点，共 4 处，均已用 ★ 标注）
+#   ★1 checkout 支持可选 PAT：secret SYNC_TOKEN 存在时用它推送（PAT 带 workflow 权限才能改 .github/workflows）
+#   ★2 同步后把 .github/workflows 整个目录还原成“同步前”的版本，使 push 永远不含工作流文件改动，
+#      默认 GITHUB_TOKEN 也能推送成功（这就是 11-22 以来每天失败的直接原因）
+#   ★3 push 失败时打印可读的错误提示
+#   ★4 增加失败时的 step summary，避免“悄悄红了十天没人发现”
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      target_commit:
+        description: 'Commit hash or tag (leave blank to use latest upstream/main commit)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          fetch-depth: 0
+          # ★1 有 SYNC_TOKEN 就用它（PAT 自带 workflow 权限），没有则退回默认 token
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Add upstream
+        run: |
+          git remote add upstream https://github.com/shuaiplus/NodeWarden.git || true
+          git fetch upstream --tags --force
+
+      - name: Resolve target commit
+        id: resolve
+        run: |
+          TRIGGER="${{ github.event_name }}"
+          MANUAL_INPUT="${{ github.event.inputs.target_commit }}"
+
+          if [ "$TRIGGER" = "schedule" ]; then
+            # Auto mode: resolve latest upstream release tag
+            LATEST_TAG=$(curl -s https://api.github.com/repos/shuaiplus/NodeWarden/releases/latest | jq -r .tag_name)
+            if [ "$LATEST_TAG" = "null" ] || [ -z "$LATEST_TAG" ]; then
+              echo "No release found in upstream."
+              exit 1
+            fi
+            TARGET_SHA=$(git rev-list -n 1 "$LATEST_TAG" 2>/dev/null)
+            if [ -z "$TARGET_SHA" ]; then
+              echo "Tag '$LATEST_TAG' not found after fetch."
+              exit 1
+            fi
+            {
+              echo "mode=auto"
+              echo "latest_tag=$LATEST_TAG"
+              echo "target_sha=$TARGET_SHA"
+            } >> "$GITHUB_OUTPUT"
+            echo "Auto mode — latest release: $LATEST_TAG ($TARGET_SHA)"
+
+          elif [ -n "$MANUAL_INPUT" ]; then
+            # Manual mode: use provided commit hash or tag
+            TARGET_SHA=$(git rev-parse "$MANUAL_INPUT" 2>/dev/null)
+            if [ -z "$TARGET_SHA" ]; then
+              echo "Cannot resolve '$MANUAL_INPUT' to a commit."
+              exit 1
+            fi
+            {
+              echo "mode=manual"
+              echo "target_sha=$TARGET_SHA"
+            } >> "$GITHUB_OUTPUT"
+            echo "Manual mode — target: $MANUAL_INPUT ($TARGET_SHA)"
+
+          else
+            # Manual mode, blank input: use latest commit on upstream/main
+            TARGET_SHA=$(git rev-parse upstream/main)
+            {
+              echo "mode=manual"
+              echo "target_sha=$TARGET_SHA"
+            } >> "$GITHUB_OUTPUT"
+            echo "Manual mode — latest commit: $TARGET_SHA"
+          fi
+
+      - name: Check if update is needed
+        id: check
+        run: |
+          TARGET_SHA="${{ steps.resolve.outputs.target_sha }}"
+          MODE="${{ steps.resolve.outputs.mode }}"
+
+          if [ "$MODE" = "manual" ]; then
+            # Manual: skip only if HEAD is exactly this commit
+            CURRENT_SHA=$(git rev-parse HEAD)
+            if [ "$CURRENT_SHA" = "$TARGET_SHA" ]; then
+              echo "Already at $TARGET_SHA — skipping."
+              echo "needs_update=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "Switching to $TARGET_SHA"
+              echo "needs_update=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            # Auto: skip if target is already in ancestry
+            if git merge-base --is-ancestor "$TARGET_SHA" HEAD 2>/dev/null; then
+              echo "Already up to date with $TARGET_SHA — skipping."
+              echo "needs_update=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "Update needed — target: $TARGET_SHA"
+              echo "needs_update=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Apply update
+        if: steps.check.outputs.needs_update == 'true'
+        run: |
+          TARGET_SHA="${{ steps.resolve.outputs.target_sha }}"
+          MODE="${{ steps.resolve.outputs.mode }}"
+          git checkout main
+          if [ "$MODE" = "manual" ]; then
+            # Hard reset allows both upgrade and rollback
+            git reset --hard "$TARGET_SHA"
+          else
+            git merge "$TARGET_SHA" --no-edit
+          fi
+
+      - name: Keep fork-local workflow files
+        # ★2 关键修复：把整个 .github/workflows 还原成同步前的状态
+        if: steps.check.outputs.needs_update == 'true'
+        run: |
+          ORIG="${{ github.sha }}"   # 触发时（= 同步前）main 的提交
+          echo "Restoring .github/workflows from $ORIG"
+          git rm -r -f --ignore-unmatch .github/workflows >/dev/null 2>&1 || true
+          git checkout "$ORIG" -- .github/workflows
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: keep fork-local workflow files after sync"
+          else
+            echo "Workflow files already identical — nothing to restore."
+          fi
+          git status --short
+
+      - name: Push
+        if: steps.check.outputs.needs_update == 'true'
+        run: |
+          # ★3 失败时给出可读提示
+          if [ "${{ steps.resolve.outputs.mode }}" = "manual" ]; then
+            ARGS="--force"
+          else
+            ARGS=""
+          fi
+          if ! git push origin main $ARGS; then
+            echo "::error::git push 被拒绝。"
+            echo "::error::若报 'refusing to allow a GitHub App to create or update workflow'，说明本次提交仍包含 .github/workflows 改动（还原步骤失效），或缺少 workflow 权限的 PAT。"
+            git log --oneline -3
+            exit 1
+          fi
+
+      - name: Summary
+        run: |
+          if [ "${{ steps.check.outputs.needs_update }}" = "true" ]; then
+            {
+              echo "### Synced successfully"
+              echo "- **Mode:** ${{ steps.resolve.outputs.mode }}"
+              echo "- **Tag:** ${{ steps.resolve.outputs.latest_tag || 'N/A (manual)' }}"
+              echo "- **Commit:** \`${{ steps.resolve.outputs.target_sha }}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Nothing to update" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Failure hint
+        # ★4 失败时写一句人话到 summary，方便判断“是真失败还是没东西可同步”
+        if: failure()
+        run: |
+          {
+            echo "### Sync FAILED"
+            echo ""
+            echo "请查看上方第一个红色的步骤。常见原因："
+            echo "- `Push` 步骤报 *refusing to allow a GitHub App to create or update workflow* → 本次同步包含 `.github/workflows` 改动，检查 \`Keep fork-local workflow files\` 步骤是否执行，或配置带 workflow 权限的 \`SYNC_TOKEN\`"
+            echo "- `Apply update` 步骤失败 → 上游与 fork 有冲突，需要在本地手动 merge"
+          } >> "$GITHUB_STEP_SUMMARY"
